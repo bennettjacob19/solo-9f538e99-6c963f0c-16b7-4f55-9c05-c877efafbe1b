@@ -63,6 +63,7 @@ async def api_error_handler(_request, exc: APIError) -> JSONResponse:
                 "details": exc.details,
             }
         },
+        headers=exc.headers or None,
     )
 
 
@@ -81,10 +82,20 @@ async def unhandled_error_handler(_request, exc: Exception) -> JSONResponse:
 
 
 @app.get("/healthz", tags=["meta"], summary="Liveness/readiness probe")
-def healthz() -> dict:
-    verifier = OpenSSLVerifier(binary=os.environ.get("OPENSSL_BIN", "openssl"))
-    return {"status": "ok", "service": "edge-chain-planner", "version": __version__,
-            "openssl": verifier.version}
+def healthz() -> JSONResponse:
+    binary = os.environ.get("OPENSSL_BIN", "openssl")
+    verifier = OpenSSLVerifier(binary=binary)
+    # Readiness requires the verifier to actually be spawnable: a missing or
+    # non-executable OpenSSL binary makes every /chain/plan request fail 503.
+    startup_broken = "version unavailable" in verifier.version
+    body = {
+        "status": "unavailable" if startup_broken else "ok",
+        "service": "edge-chain-planner",
+        "version": __version__,
+        "openssl": verifier.version,
+        "openssl_binary": binary,
+    }
+    return JSONResponse(status_code=503 if startup_broken else 200, content=body)
 
 
 @app.get("/", tags=["meta"], summary="Service pointer")

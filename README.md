@@ -77,6 +77,35 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000
 校验失败：Pydantic 结构/长度错误返回 `422`；PEM 解析失败、时间/域名非法等语义
 错误返回 `400`，体为 `{"error":{"code":"INVALID_PEM"|"INVALID_REQUEST", ...}}`。
 
+### 核验故障与 HTTP 503（可重试）
+
+OpenSSL 核验的非通过结果被严格分成四类，**“证书被拒”与“核验器故障”永不混同**：
+
+| `verification.kind` | 含义 | 对结论的影响 |
+| --- | --- | --- |
+| `accepted` | OpenSSL 正常退出且返回码 0 | 该（链, 组）对通过 |
+| `rejected` | OpenSSL 正常退出且非 0：未知 CA、过期、域名/用途不符等**明确拒绝** | 该链对该组不可用，但更长的链仍可通过，搜索继续 |
+| `startup_failure` | `openssl` 进程**无法启动**（二进制缺失/不可执行/`exec` 失败） | 环境故障，无裁决；同请求内不重试 |
+| `timeout` | OpenSSL 在超时时间内未给出裁决 | 瞬时故障，允许**一次**补验 |
+| `killed` | 进程启动后被信号终止（负返回码，或 shell 约定的 ≥128 退出） | 瞬时故障，允许**一次**补验 |
+
+- 只要搜索到达的某个（链, 组）对仍是**未决故障**，就不能给出任何确定结论：
+  更短的候选链可能本来能通过（已通过的链不能被报成最短），堆耗尽也不能证明
+  “无解”。此时接口返回 **HTTP 503 `VERIFIER_UNAVAILABLE`**，带 `Retry-After: 5`
+  与 `details.retryable=true`，并逐条列出故障的组、故障种类、链长/字节数、完整
+  核验命令与输出；`faults[].verification` 中还带 `attempts`/`retried`/`retried_after`
+  审计字段。**恢复后用完全相同的请求体重试即可**。
+- 共同链搜索、逐组配链搜索以及“放开字节限额”的诊断搜索，任一阶段出现可能改变
+  共同链、逐组结论或超限（`CHAIN_EXCEEDS_LIMIT`）诊断的故障，一律返回 503。
+- 同一次请求内，同一条链对同一组（按链 PEM/根 PEM/时刻/域名缓存键）**最多补验
+  一次**：仅 `timeout`/`killed` 触发补验；`startup_failure` 属于环境问题，重试无
+  意义，不补验。核验缓存在请求结束后随 verifier 一并释放。
+- `verification` 体新增 `kind`、`retried`、`retried_after`、`attempts`；响应
+  `search` 新增 `openssl_retries`（补验次数），与 `openssl_invocations`（实际子进程
+  调用总数）一并统计。
+- `/healthz` 在 OpenSSL 二进制不可启动时返回 **503 `status=unavailable`**，可直接
+  作为就绪探针。
+
 ### 响应一：存在共同链 `status = "common_chain_found"`
 
 关键字段：
@@ -146,7 +175,12 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000
      CA 需 `CA:TRUE`/`keyCertSign`）；
    - 域名由 `-verify_hostname` 判定（不匹配输出 `hostname mismatch`）；
    - 命令、退出码、合并输出与 OpenSSL 版本都回传响应，可审计、可复算。
-   - 核验结果按（链哈希、根哈希、时刻、域名） memoize，共同搜索与逐组搜索共享。
+   - 核验结果按（链哈希、根哈希、时刻、域名） memoize，共同搜索与逐组搜索共享，
+     缓存生命周期为一次请求；
+   - 结果按 `accepted / rejected / startup_failure / timeout / killed` 五值分类
+     （`rejected` 是证书层面的明确拒绝，后三类是无裁决的核验器故障）。仅
+     `timeout/killed` 在同一请求内对同一（链, 组）对补验至多一次；故障未消除时
+     整个请求以 503 结束而不是给出可能错误的最短链/无解结论。
 5. **无共同链的逐组评估**：对每组单独跑同一搜索（限额为其有效限额）；失败时
    再做一次不限字节搜索以区分“根本配不出”与“能配但超限”，并给出最小字节数。
 
@@ -189,7 +223,32 @@ uvicorn app.main:app --host 127.0.0.1 --port 8000
 最近一次在本仓库环境的运行结果：
 
 ```
-== RESULT: 55 passed, 0 failed, 55 total ==
+== RESULT: 59 passed, 0 failed, 59 total ==
+```
+
+### 故障注入端到端测试 `test-work/fault-e2e/run_fault_e2e.py`（仅标准库）
+
+用可替换的 OpenSSL 包装脚本（位于独立目录，不被应用导入）模拟四类核验器异常，
+对真实 uvicorn 实例发真实 HTTP 请求，验证 503 语义与恢复行为：
+
+- 包装器 `openssl-kill`（每次 `verify` 都被 SIGKILL）→ 共同链与无共同链两种请求
+  都返回 **503 `VERIFIER_UNAVAILABLE`**、`fault_kinds=["killed"]`、带 `Retry-After`，
+  且响应体不含任何链结论；
+- 不可执行二进制 `openssl-nonexec` 与完全缺失的路径 → `kind=startup_failure` 的
+  503，`/healthz` 同时变为 503 `unavailable`，且不做无意义的补验（`attempts=1`）；
+- 包装器 `openssl-timeout`（配 `OPENSSL_VERIFY_TIMEOUT=2`）→ `kind=timeout`、
+  `timed_out=true` 的 503；
+- 包装器 `openssl-flaky`（每条链首次核验被杀、其后放行）→ 一次请求内自动补验成功，
+  返回正常 200 且字节最优；`openssl_retries` 与实际子进程计数一致，包装器日志证明
+  每条链最多被杀一次（同链同组至多补验一次）；
+- **恢复演练**：持续 503 的服务用健康二进制在同端口重启后，**原样重发同一请求体**
+  即得到与基线一致的 200 与 2633 B 最优链；
+- 过期证书等场景仍返回 200，结果分类为 `rejected`，证明明确拒绝不会被误报成故障。
+
+最近一次运行结果：
+
+```
+== FAULT E2E RESULT: 42 passed, 0 failed, 42 total ==
 ```
 
 覆盖要点：
@@ -235,8 +294,9 @@ app/
 scripts/
   make_fixtures.sh      # OpenSSL 生成交叉签名/无共同链两套 PKI
   payload_from_fixtures.py  # 生成可粘贴 /docs 的请求 JSON
-  selftest.py           # 55 项端到端自测 + 独立暴力 OpenSSL 预言机
+  selftest.py           # 59 项端到端自测 + 独立暴力 OpenSSL 预言机
 test-work/              # （gitignore）生成的夹具、请求体与报告
+  fault-e2e/            # 故障注入：OpenSSL 包装器 + 42 项 503/恢复端到端测试
 ```
 
 ---
@@ -254,8 +314,15 @@ test-work/              # （gitignore）生成的夹具、请求体与报告
 - 每组都用 OpenSSL CLI 核验**同一份返回链**，只信任该组根，覆盖启用时刻有效性、
   `sslserver` 用途与域名；响应带完整命令与输出供审计。
 - 无共同链时逐组给出“同一限额内能否单独配成”、最小链/大小或超限/不可核验诊断。
+- **核验故障分级与 503 语义**：OpenSSL 结果区分 `accepted / rejected /
+  startup_failure / timeout / killed`；明确拒绝只表示该链对该组不可用（更长链仍可
+  通过），核验器故障则表示无裁决——共同链、逐组配链、超限诊断任一环节受故障影响
+  都返回 HTTP 503 `VERIFIER_UNAVAILABLE`（带原因、故障明细与 `Retry-After`），恢复
+  后可用原请求体重试；能判定时照常返回原格式。
+- **补验纪律**：同请求内同一条链对同一组最多补验一次，且仅 `timeout/killed` 触发；
+  更短候选未获裁决时，已通过的链不会被报为最短。
 - Dockerfile + Docker Compose（含 openssl、健康检查）、PKI 夹具脚本、
-  payload 助手、55 项端到端自测与独立预言机、本说明。
+  payload 助手、59 项端到端自测、42 项故障注入测试与独立预言机、本说明。
 
 ### 已验证（本工作环境实测）
 
@@ -263,19 +330,26 @@ test-work/              # （gitignore）生成的夹具、请求体与报告
   （fastapi 0.115.6 / uvicorn 0.34.0 / pydantic 2.14.4 / cryptography 44.0.0）
   下以 uvicorn 真实启动；`/openapi.json` 与 `/docs`（含本地静态资源）200。
 - 系统 OpenSSL 3.0.22 下，手工矩阵确认：`L+A+C` 与 `L+B+D` 对旧/新两组
-  严格隔离核验均 `OK`；`L+A` 仅旧组、`L+B` 仅新组；2030 时刻报过期、
-  错误域名报 `hostname mismatch`。
-- `scripts/selftest.py` 对运行中的 HTTP 服务 **55/55 全部通过**，且 API 的最优
+  严格隔离核验均 `OK`；`L+A` 仅旧组、`L+B` 仅新组；2030 时刻报过期（分类
+  `rejected`）、错误域名报 `hostname mismatch`。
+- `scripts/selftest.py` 对运行中的 HTTP 服务 **59/59 全部通过**，且 API 的最优
   大小/逐组大小与独立暴力枚举 + 直接 OpenSSL 核验的预言机完全一致。
-- `docker-compose.yml` 通过 YAML 解析与配置核对；Python 文件均通过编译/导入。
+- `test-work/fault-e2e/run_fault_e2e.py` 对多组带故障注入的真实 uvicorn 实例
+  **42/42 全部通过**：kill/startup/timeout 均得 503 且明细正确，flaky 场景一次
+  补验后恢复 200，同链同组补验不超过一次，恢复后原请求重试得到一致最优链。
+- `docker-compose.yml` 与 `Dockerfile` 通过 YAML/指令静态核对；Python 文件均通过
+  编译/导入；全部模块在同版本依赖下实测。
 
 ### 待完成 / 已知限制
 
-- **本沙箱没有 Docker 运行时**（无 `docker`/`podman` 二进制与 daemon、非 root），
-  因此 `docker compose up --build` 未在本机实际执行；镜像与编排已按标准方式编写、
-  依赖版本与实测一致，请在有 Docker 的环境执行一次
-  `docker compose up --build` 并跑 `python3 scripts/selftest.py --base-url http://localhost:8080`
-  做容器化验收。
+- **本沙箱没有 Docker 运行时**（无 `docker`/`podman`/`nerdctl` 二进制、无 daemon
+  套接字、非 root 且无 sudo），因此 `docker compose up --build` 未在本机实际执行；
+  镜像与编排已按标准方式编写、依赖版本与本机 venv 实测完全一致，请在有 Docker 的
+  环境执行一次
+  `docker compose up --build` 并依次运行
+  `python3 scripts/selftest.py --base-url http://localhost:8080` 与
+  `python3 test-work/fault-e2e/run_fault_e2e.py`（后者默认连本机 8011-8016 端口，
+  可按需改用 `OPENSSL_BIN` 指向容器化服务做联调）做容器化验收。
 - 服务定位为离线内网/运维工具，**未内置鉴权与 TLS 监听**；生产部署应由网关/
   反向代理或网络策略限制访问。
 - 搜索设有 100,000 状态的安全阀，超出返回 `500 SEARCH_SPACE_TOO_LARGE`；

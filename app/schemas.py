@@ -123,8 +123,23 @@ class CertDTO(BaseModel):
 
 class VerificationDTO(BaseModel):
     ok: bool
+    #: Verdict/fault classification:
+    #: accepted | rejected | startup_failure | timeout | killed.
+    kind: Literal[
+        "accepted",
+        "rejected",
+        "startup_failure",
+        "timeout",
+        "killed",
+    ] = "rejected"
     returncode: int | None = None
     timed_out: bool = False
+    #: True when this result comes from the single supplementary retry.
+    retried: bool = False
+    #: Transient fault kind that triggered the supplementary retry.
+    retried_after: str | None = None
+    #: Number of real subprocess calls behind this result (1, or 2 if retried).
+    attempts: int = 1
     command: list[str] = []
     output: str = ""
     openssl_version: str = ""
@@ -169,6 +184,8 @@ class SearchStatsDTO(BaseModel):
     common_pushed: int = 0
     common_truncated: bool = False
     openssl_invocations: int = 0
+    #: Supplementary retries performed after transient faults (timeout/killed).
+    openssl_retries: int = 0
     candidates_total: int = 0
     candidates_usable: int = 0
     ignored_certificates: list[IgnoredCertDTO] = []

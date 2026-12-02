@@ -284,6 +284,8 @@ def main() -> int:
         for g in ("legacy-terminals", "new-terminals"):
             v = gr.get(g, {}).get("verification", {})
             check(f"API group_results[{g}].verification.ok", v.get("ok") is True, v.get("output", "")[-200:])
+            check(f"API group_results[{g}].verification.kind=accepted",
+                  v.get("kind") == "accepted", str(v.get("kind")))
             check(f"API used -attime/-purpose/-verify_hostname for {g}",
                   any("-attime" in c for c in v.get("command", []))
                   and any("sslserver" in c for c in v.get("command", []))
@@ -360,9 +362,15 @@ def main() -> int:
         blob = json.dumps(resp)
         check("future activation: OpenSSL expiry error surfaced", "has expired" in blob,
               "no expiry text in response")
+        check("future activation: outcomes classified kind=rejected (not a fault)",
+              '"kind":"rejected"' in blob.replace(" ", "") and "startup_failure" not in blob
+              and '"timeout"' not in blob and '"killed"' not in blob)
         plans = resp.get("group_plans", [])
         check("future activation: no group configurable",
               all(p.get("individually_configurable") is False for p in plans) and len(plans) == 2)
+        check("search stats expose openssl_retries counter",
+              resp.get("search", {}).get("openssl_retries") == 0,
+              str(resp.get("search", {}))[:200])
 
     # ---- 8. wrong domain -> hostname check enforced ----
     code, resp = post_json(args.base_url, build_payload(

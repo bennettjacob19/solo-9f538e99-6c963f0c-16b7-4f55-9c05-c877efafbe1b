@@ -14,8 +14,24 @@ OpenSSL for every required group *and* fits the byte cap is therefore the
 minimum-byte common chain.  If the heap is exhausted, no linked chain within the
 cap satisfies the predicate.
 
+OpenSSL outcomes are split into two fundamentally different classes:
+
+* a **verdict** — ``accepted`` or ``rejected`` — is a definitive answer for a
+  (chain, group) pair. A chain explicitly rejected by any group can never be a
+  common chain for that group set, but it is still extended because a longer
+  chain may verify;
+* an **infrastructure fault** — ``startup_failure``, ``timeout`` or
+  ``killed`` — produces *no* verdict. Such a (chain, group) pair is
+  **unresolved**: the chain cannot be reported as the shortest (a shorter,
+  possibly-acceptable chain remains unverified) and an exhausted search cannot
+  be reported as "no chain exists". When any explored pair stays unresolved the
+  search returns ``unresolved=True`` with fault details so the service layer can
+  answer HTTP 503 instead of a misleading definitive response.
+
 The OpenSSL checks are memoized by :class:`OpenSSLVerifier`, so the common
-search and the per-group standalone searches share results.
+search and the per-group standalone searches share results, and each
+(chain, group) pair is verified at most twice (one attempt plus at most one
+supplementary retry) per request.
 """
 
 from __future__ import annotations
@@ -45,6 +61,18 @@ class GroupSpec:
 
 
 @dataclass
+class FaultEvent:
+    """One unresolved (chain, group) verification fault."""
+
+    group: str
+    kind: str
+    error: str | None
+    seq: tuple[int, ...]
+    size_bytes: int
+    outcome: VerifyOutcome
+
+
+@dataclass
 class SearchResult:
     found: bool
     seq: tuple[int, ...] | None = None
@@ -58,6 +86,12 @@ class SearchResult:
     #: Outcome of the last popped state when no chain passed (diagnostics).
     last_outcomes: dict[str, VerifyOutcome] = field(default_factory=dict)
     last_seq: tuple[int, ...] | None = None
+    #: True when at least one explored (chain, group) pair produced an
+    #: infrastructure fault instead of a verdict: the search has no definitive
+    #: answer and the request must fail with HTTP 503.
+    unresolved: bool = False
+    #: Every unresolved fault encountered while exploring, for the 503 body.
+    faults: list[FaultEvent] = field(default_factory=list)
 
 
 def find_min_chain(
@@ -89,6 +123,7 @@ def find_min_chain(
     pushed = 1
     last_outcomes: dict[str, VerifyOutcome] = {}
     last_seq: tuple[int, ...] | None = None
+    faults: list[FaultEvent] = []
 
     while heap:
         size, _, seq = heapq.heappop(heap)
@@ -100,6 +135,7 @@ def find_min_chain(
 
         outcomes: dict[str, VerifyOutcome] = {}
         all_ok = True
+        state_unresolved = False
         for group in groups:
             outcome = verifier.verify_chain(
                 chain_pem=chain_pem,
@@ -108,11 +144,23 @@ def find_min_chain(
                 domain=domain,
             )
             outcomes[group.name] = outcome
-            if not outcome.ok:
+            if outcome.is_fault:
+                # No verdict for this (chain, group) pair.
+                state_unresolved = True
+                faults.append(FaultEvent(
+                    group=group.name,
+                    kind=outcome.kind,
+                    error=outcome.error,
+                    seq=seq,
+                    size_bytes=size,
+                    outcome=outcome,
+                ))
+            elif not outcome.ok:
+                # Definitive OpenSSL rejection for this group.
                 all_ok = False
         last_outcomes = outcomes
 
-        if all_ok:
+        if all_ok and not state_unresolved:
             return SearchResult(
                 found=True,
                 seq=seq,
@@ -131,6 +179,25 @@ def find_min_chain(
                 truncated=True,
                 last_outcomes=outcomes,
                 last_seq=seq,
+                unresolved=bool(faults),
+                faults=faults,
+            )
+
+        # A fault on this state means an unresolved pair was reached *before*
+        # any accepting chain. Because the heap is byte-ordered, every not-yet-
+        # explored chain is at least as large; no shortest chain can ever be
+        # proven from here, and exhaustion cannot prove absence. Stop early and
+        # let the service layer return 503. Definitive rejections below still
+        # get extended because longer chains may verify.
+        if state_unresolved:
+            return SearchResult(
+                found=False,
+                explored=explored,
+                pushed=pushed,
+                last_outcomes=outcomes,
+                last_seq=seq,
+                unresolved=True,
+                faults=faults,
             )
 
         # Extend the current chain by one unused, linkage-valid candidate.
@@ -158,4 +225,8 @@ def find_min_chain(
         pushed=pushed,
         last_outcomes=last_outcomes,
         last_seq=last_seq,
+        # Defensive: with the early-return above the heap can only exhaust
+        # cleanly when every explored pair got a definitive verdict.
+        unresolved=bool(faults),
+        faults=faults,
     )

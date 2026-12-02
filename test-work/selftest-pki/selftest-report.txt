@@ -17,8 +17,10 @@ PASS  reported size equals sum of selected DER bytes
 PASS  returned chain independently OpenSSL-OK for legacy-terminals
 PASS  returned chain independently OpenSSL-OK for new-terminals
 PASS  API group_results[legacy-terminals].verification.ok
+PASS  API group_results[legacy-terminals].verification.kind=accepted
 PASS  API used -attime/-purpose/-verify_hostname for legacy-terminals
 PASS  API group_results[new-terminals].verification.ok
+PASS  API group_results[new-terminals].verification.kind=accepted
 PASS  API used -attime/-purpose/-verify_hostname for new-terminals
 PASS  optimal common chain uses a root-bridge cross certificate
 PASS  search stats reported
@@ -45,7 +47,9 @@ PASS  tight cap: new-terminals still individually configurable within 1838B
 PASS  future-time request HTTP 200
 PASS  future activation -> no_common_chain
 PASS  future activation: OpenSSL expiry error surfaced
+PASS  future activation: outcomes classified kind=rejected (not a fault)
 PASS  future activation: no group configurable
+PASS  search stats expose openssl_retries counter
 PASS  wrong-domain request HTTP 200
 PASS  wrong domain -> no_common_chain
 PASS  wrong domain: OpenSSL hostname mismatch surfaced
@@ -54,4 +58,4 @@ PASS  garbage leaf PEM rejected with 400 INVALID_PEM
 PASS  empty groups rejected with 422
 PASS  invalid activation time rejected with 400
 
-55 passed, 0 failed
+59 passed, 0 failed

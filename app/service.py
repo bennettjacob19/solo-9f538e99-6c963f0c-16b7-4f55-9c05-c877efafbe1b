@@ -19,23 +19,104 @@ from .certstore import (
     split_pem_blocks,
 )
 from .openssl_verify import OpenSSLVerifier
-from .planner import GroupSpec, SearchResult, find_min_chain
+from .planner import FaultEvent, GroupSpec, SearchResult, find_min_chain
 from .schemas import PlanRequest
 
 
 class APIError(Exception):
     def __init__(self, status_code: int, code: str, message: str,
-                 details: dict[str, Any] | None = None) -> None:
+                 details: dict[str, Any] | None = None,
+                 headers: dict[str, str] | None = None) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.code = code
         self.message = message
         self.details = details or {}
+        self.headers = headers or {}
 
 
 def _cert_dto(cert: CertInfo, *, role: str, position: int | None = None,
               candidate_index: int | None = None) -> dict:
     return cert.to_dto(role=role, position=position, candidate_index=candidate_index)
+
+
+# Human-readable explanations per OpenSSL fault kind.
+_FAULT_MESSAGES = {
+    "startup_failure": (
+        "the OpenSSL verifier process could not be started, so no certificate "
+        "verdict exists"
+    ),
+    "timeout": (
+        "OpenSSL verification timed out before producing a verdict"
+    ),
+    "killed": (
+        "the OpenSSL verifier process was terminated before producing a verdict"
+    ),
+}
+
+
+def _fault_dto(event: FaultEvent) -> dict[str, Any]:
+    return {
+        "group": event.group,
+        "fault": event.kind,
+        "reason": _FAULT_MESSAGES.get(event.kind, "OpenSSL verification did not produce a verdict"),
+        "detail": event.error,
+        "chain_size_bytes": event.size_bytes,
+        "chain_length": 1 + len(event.seq),
+        "verification": event.outcome.to_dto(),
+    }
+
+
+def _raise_if_unresolved(
+    result: SearchResult,
+    *,
+    phase: str,
+    groups: list[GroupSpec],
+) -> None:
+    """Turn an unresolved (fault-affected) search into a retryable HTTP 503.
+
+    A fault means the search can neither prove a chain valid nor prove its
+    absence: the shortest chain might still be among the unverified prefixes,
+    and per-group feasibility / over-limit diagnostics are not settled either.
+    The caller may repeat the identical request after the verifier recovers.
+    """
+    if not result.unresolved:
+        return
+    group_names = [g.name for g in groups]
+    kinds = sorted({e.kind for e in result.faults})
+    affected_groups = sorted({e.group for e in result.faults})
+    kind_summary = ", ".join(kinds) if kinds else "verifier_fault"
+    phase_label = {
+        "common": "the common-chain search",
+        "standalone": "a per-group standalone search",
+        "unconstrained": "an unconstrained per-group diagnostic search",
+    }.get(phase, phase)
+    message = (
+        f"OpenSSL verification could not complete during {phase_label} "
+        f"({kind_summary}); the result for group(s) {', '.join(affected_groups)} "
+        "is undetermined, so no definitive chain plan can be returned. The "
+        "verifier is an infrastructure dependency: retry the identical request "
+        "after it recovers."
+    )
+    raise APIError(
+        503,
+        "VERIFIER_UNAVAILABLE",
+        message,
+        {
+            "retryable": True,
+            "retry_hint": (
+                "resend the same request body unchanged once the OpenSSL "
+                "verifier is available again"
+            ),
+            "search_phase": phase,
+            "groups": group_names,
+            "affected_groups": affected_groups,
+            "fault_kinds": kinds,
+            "sequences_explored": result.explored,
+            "faults": [_fault_dto(e) for e in result.faults],
+        },
+        headers={"Retry-After": "5"},
+    )
 
 
 def _group_plan_dto(
@@ -275,6 +356,9 @@ def plan_chain(req: PlanRequest) -> dict[str, Any]:
             activation_epoch=activation_epoch,
             domain=domain,
         )
+        # A fault leaves this group's standalone verdict undetermined: do not
+        # report either configurability or a shortest chain.
+        _raise_if_unresolved(result, phase="standalone", groups=[group])
         unconstrained: SearchResult | None = None
         if not result.found and not result.truncated:
             # Diagnose whether a chain exists at all when the byte cap is lifted.
@@ -288,6 +372,9 @@ def plan_chain(req: PlanRequest) -> dict[str, Any]:
                 activation_epoch=activation_epoch,
                 domain=domain,
             )
+            # A fault while lifting the cap can change CHAIN_EXCEEDS_LIMIT /
+            # NO_VERIFIABLE_CHAIN diagnostics, so it is also a 503.
+            _raise_if_unresolved(unconstrained, phase="unconstrained", groups=[group])
         dto = _group_plan_dto(
             group,
             shared_cap,
@@ -301,12 +388,16 @@ def plan_chain(req: PlanRequest) -> dict[str, Any]:
             dto["selected_certificates"] = cert_dtos_for_seq(unconstrained.seq)
         return dto
 
-    stats_base = {
-        "candidates_total": len(raw_candidates),
-        "candidates_usable": len(usable),
-        "ignored_certificates": ignored,
-        "openssl_invocations": verifier.invocations,
-    }
+    def search_stats() -> dict[str, Any]:
+        # Counters are read at response assembly: both values keep changing as
+        # the common search, standalone searches and supplementary retries run.
+        return {
+            "candidates_total": len(raw_candidates),
+            "candidates_usable": len(usable),
+            "ignored_certificates": ignored,
+            "openssl_invocations": verifier.invocations,
+            "openssl_retries": verifier.retries,
+        }
 
     # ---------- common-chain search under the binding cap ----------
     common_cap = min([shared_cap, *[g.limit_bytes for g in groups]])
@@ -320,6 +411,10 @@ def plan_chain(req: PlanRequest) -> dict[str, Any]:
         activation_epoch=activation_epoch,
         domain=domain,
     )
+
+    # Faults first: an unresolved pair may hide a shorter acceptable chain or
+    # invalidate the "no common chain" conclusion entirely.
+    _raise_if_unresolved(common, phase="common", groups=groups)
 
     if common.truncated and not common.found:
         raise APIError(
@@ -374,11 +469,10 @@ def plan_chain(req: PlanRequest) -> dict[str, Any]:
             "group_plans": [],
             "group_standalone_minimums": standalone,
             "search": {
-                **stats_base,
+                **search_stats(),
                 "common_sequences_explored": common.explored,
                 "common_pushed": common.pushed,
                 "common_truncated": common.truncated,
-                "openssl_invocations": verifier.invocations,
             },
             "notes": notes,
         }
@@ -411,11 +505,10 @@ def plan_chain(req: PlanRequest) -> dict[str, Any]:
         "group_plans": group_plans,
         "group_standalone_minimums": [],
         "search": {
-            **stats_base,
+            **search_stats(),
             "common_sequences_explored": common.explored,
             "common_pushed": common.pushed,
             "common_truncated": common.truncated,
-            "openssl_invocations": verifier.invocations,
         },
         "notes": notes,
     }
